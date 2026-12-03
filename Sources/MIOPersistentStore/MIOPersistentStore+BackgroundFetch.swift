@@ -1,0 +1,262 @@
+//
+//  MIOPersistentStore+BackgroundFetch.swift
+//
+//  Created by MIO Research Labs on 2026.
+//
+
+#if APPLE_CORE_DATA
+
+import Foundation
+import MIOCore
+import MIOCoreData
+import MIOCoreLogger
+
+// MARK: - Request type
+
+/// The request type that asks the store to answer without waiting for the server.
+///
+/// It is a class, not a flag, because SwiftUI copies the request before fetching:
+/// the class survives the copy. Any other `NSFetchRequest` stays synchronous, which
+/// the code that reads its results on the next line depends on.
+public final class MPSBackgroundFetchRequest: NSFetchRequest<NSManagedObject>
+{
+}
+
+// MARK: - State
+
+struct MPSBackgroundFetchRecord
+{
+    enum Phase
+    {
+        case idle
+        case loading
+        case failed(error: Error, load: MPSBackgroundFailedLoad)
+    }
+
+    let entityName: String
+    var resultIDs = [NSManagedObjectID]()
+    var phase = Phase.idle
+
+    var isLoading: Bool
+    {
+        if case .loading = phase { return true }
+        return false
+    }
+
+    var error: Error?
+    {
+        if case .failed(let error, _) = phase { return error }
+        return nil
+    }
+}
+
+struct MPSBackgroundFailedLoad
+{
+    let request: MPSFetchRequest
+    let entity: NSEntityDescription
+    weak var context: NSManagedObjectContext?
+}
+
+extension MIOPersistentStore
+{
+    // MARK: - Fetch activity
+
+    /// Posted on the main queue when a background load starts, ends or fails.
+    ///
+    /// A view cannot tell "still loading" from "no rows" by looking at an empty
+    /// `@FetchRequest`, so it listens to this and asks `isFetching(entityName:)`.
+    public static let fetchActivityDidChange = Notification.Name( "MIOPersistentStoreFetchActivityDidChange" )
+
+    /// Whether a background load of that entity is running. Drives the spinner.
+    public func isFetching ( entityName: String ) -> Bool {
+        return cacheQueue.sync { backgroundFetchRecords.values.contains { $0.entityName == entityName && $0.isLoading } }
+    }
+
+    /// The error of the last background load of that entity, until the next one starts.
+    ///
+    /// A background load fails after `execute` has already returned, so it has no
+    /// caller to throw to. This is where the view finds it.
+    public func fetchError ( entityName: String ) -> Error? {
+        return cacheQueue.sync { backgroundFetchRecords.values.first { $0.entityName == entityName && $0.error != nil }?.error }
+    }
+
+    /// Starts again the background loads of that entity that failed.
+    ///
+    /// After a failure nothing is left running, and a `@FetchRequest` does not
+    /// fetch again by itself, so this is what a Retry button calls. The rows
+    /// reach the context the same way as in the first load.
+    public func retryFailedFetches ( entityName: String ) {
+        var loads = [( signature: String, load: MPSBackgroundFailedLoad, context: NSManagedObjectContext )]()
+
+        cacheQueue.sync {
+            for ( signature, record ) in backgroundFetchRecords where record.entityName == entityName {
+                guard case .failed( _, let load ) = record.phase else { continue }
+
+                guard let context = load.context else {
+                    backgroundFetchRecords[ signature ]?.phase = .idle
+                    continue
+                }
+
+                backgroundFetchRecords[ signature ]?.phase = .loading
+                loads.append( ( signature, load, context ) )
+            }
+        }
+
+        _post_fetch_activity()
+
+        for item in loads {
+            _load( item.load.request, entity: item.load.entity, signature: item.signature, into: item.context )
+        }
+    }
+
+    // MARK: - Entry points from execute
+
+    func cachedObjects ( for fetchRequest: NSFetchRequest<NSManagedObject>, with context: NSManagedObjectContext ) -> [Any]? {
+        guard let object_ids = _self_in_object_ids( of: fetchRequest.predicate ) else { return nil }
+        guard _are_cached( object_ids ) else { return nil }
+
+        switch fetchRequest.resultType {
+        case .managedObjectIDResultType: return object_ids
+        default: return object_ids.map { context.object( with: $0 ) }
+        }
+    }
+
+    func backgroundFetchObjects ( fetchRequest: NSFetchRequest<NSManagedObject>, with context: NSManagedObjectContext ) throws -> [Any] {
+
+        let request = try storeRequest( for: fetchRequest )
+        let entity = fetchRequest.entity!
+        let entity_name = entity.name!
+        let signature = _signature( of: fetchRequest )
+
+        var known_ids = [NSManagedObjectID]()
+        var starts = false
+
+        cacheQueue.sync {
+            var record = backgroundFetchRecords[ signature ] ?? MPSBackgroundFetchRecord( entityName: entity_name )
+            known_ids = record.resultIDs
+
+            if record.isLoading == false {
+                for ( other_signature, other ) in backgroundFetchRecords where other.entityName == entity_name && other.error != nil {
+                    backgroundFetchRecords[ other_signature ]?.phase = .idle
+                }
+
+                record.phase = .loading
+                starts = true
+            }
+
+            backgroundFetchRecords[ signature ] = record
+        }
+
+        if starts {
+            _post_fetch_activity()
+            _load( request, entity: entity, signature: signature, into: context )
+        }
+
+        return _cached_objects( known_ids, in: context )
+    }
+
+    // MARK: - Loading and merging
+
+    private func _load ( _ request: MPSFetchRequest, entity: NSEntityDescription, signature: String, into context: NSManagedObjectContext ) {
+
+        nonisolated(unsafe) let request = request
+        nonisolated(unsafe) let entity = entity
+        nonisolated(unsafe) let store = self
+        weak let weak_context = context
+
+        DispatchQueue.global( qos: .userInitiated ).async {
+            do {
+                let object_ids = try store.loadObjectIDs( request, entity: entity )
+
+                let known_ids = store.cacheQueue.sync {
+                    let known_ids = Set( store.backgroundFetchRecords[ signature ]?.resultIDs ?? [] )
+                    store.backgroundFetchRecords[ signature ]?.resultIDs = object_ids
+                    store.backgroundFetchRecords[ signature ]?.phase = .idle
+                    return known_ids
+                }
+
+                weak_context?.perform {
+                    guard let context = weak_context else { return }
+
+                    let changed = Set( store._changed_object_ids( in: object_ids ) )
+                    let registered = object_ids.filter { context.registeredObject( for: $0 ) != nil }
+                    let updated = registered.filter { changed.contains( $0 ) || known_ids.contains( $0 ) == false }
+                    let inserted = object_ids.filter { context.registeredObject( for: $0 ) == nil }
+
+                    if inserted.isEmpty && updated.isEmpty { return }
+
+                    NSManagedObjectContext.mergeChanges( fromRemoteContextSave: [ NSInsertedObjectsKey: inserted, NSUpdatedObjectsKey: updated ], into: [ context ] )
+                }
+            }
+            catch {
+                Log.error( "MIOPersistentStore: background fetch of \( entity.name ?? "?" ) failed: \( error )" )
+
+                store.cacheQueue.sync {
+                    store.backgroundFetchRecords[ signature ]?.phase = .failed( error: error, load: MPSBackgroundFailedLoad( request: request, entity: entity, context: weak_context ) )
+                }
+            }
+
+            store._post_fetch_activity()
+        }
+    }
+
+    private func _changed_object_ids ( in object_ids: [NSManagedObjectID] ) -> [NSManagedObjectID] {
+        return object_ids.filter { object_id in
+            guard let identifier = referenceObject( for: object_id ) as? UUID else { return false }
+            guard let node = try? cacheNode( withIdentifier: identifier, entity: object_id.entity ) else { return false }
+
+            return cacheQueue.sync {
+                let is_changed = node.mergedVersion != node.version
+                node.mergedVersion = node.version
+                return is_changed
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func _post_fetch_activity () {
+        nonisolated(unsafe) let store = self
+
+        DispatchQueue.main.async {
+            NotificationCenter.default.post( name: MIOPersistentStore.fetchActivityDidChange, object: store )
+        }
+    }
+
+    private func _cached_objects ( _ object_ids: [NSManagedObjectID], in context: NSManagedObjectContext ) -> [NSManagedObject] {
+        return object_ids.compactMap { object_id in
+            guard let identifier = referenceObject( for: object_id ) as? UUID else { return nil }
+            guard let node = try? cacheNode( withIdentifier: identifier, entity: object_id.entity ), node.version > 0 else { return nil }
+            return context.object( with: object_id )
+        }
+    }
+
+    private func _are_cached ( _ object_ids: [NSManagedObjectID] ) -> Bool {
+        return cacheQueue.sync {
+            object_ids.allSatisfy { object_id in
+                guard let identifier = referenceObject( for: object_id ) as? UUID, let entity_name = object_id.entity.name else { return false }
+                guard let node = nodesByCacheKey[ MPSCacheKey( entityName: entity_name, id: identifier ) ] else { return false }
+                return node.version > 0
+            }
+        }
+    }
+
+    private func _self_in_object_ids ( of predicate: NSPredicate? ) -> [NSManagedObjectID]? {
+        guard let comparison = predicate as? NSComparisonPredicate, comparison.predicateOperatorType == .in else { return nil }
+        guard comparison.leftExpression.expressionType == .evaluatedObject, comparison.rightExpression.expressionType == .constantValue else { return nil }
+
+        if let object_ids = comparison.rightExpression.constantValue as? [NSManagedObjectID] { return object_ids }
+        if let object_ids = comparison.rightExpression.constantValue as? Set<NSManagedObjectID> { return Array( object_ids ) }
+
+        return nil
+    }
+
+    private func _signature ( of fetchRequest: NSFetchRequest<NSManagedObject> ) -> String {
+        let sort = ( fetchRequest.sortDescriptors ?? [] ).map { "\( $0.key ?? "" ):\( $0.ascending )" }.joined( separator: "," )
+        let relationships = ( fetchRequest.relationshipKeyPathsForPrefetching ?? [] ).joined( separator: "," )
+
+        return "\( fetchRequest.entityName ?? "" )|\( fetchRequest.predicate?.predicateFormat ?? "" )|\( sort )|\( relationships )|\( fetchRequest.fetchLimit )|\( fetchRequest.fetchOffset )"
+    }
+}
+
+#endif

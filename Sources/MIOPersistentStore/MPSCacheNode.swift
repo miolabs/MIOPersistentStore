@@ -29,6 +29,7 @@ open class MPSCacheNode : NSObject
     let _identifier:UUID
     let _entity:NSEntityDescription
     var _version:UInt64 = 0
+    var mergedVersion:UInt64 = 0
     var _objectID:NSManagedObjectID
 
     let cacheKey: MPSCacheKey
