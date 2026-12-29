@@ -135,10 +135,12 @@ open class MIOPersistentStore: NSIncrementalStore
         switch request {
             
         case let fetchRequest as NSFetchRequest<NSManagedObject>:
-            #if APPLE_CORE_DATA
-            if let cached = cachedObjects( for: fetchRequest, with: context! ) {
-                return cached
+            // A fetch by object IDs (SELF IN ...) names its rows already, so
+            // it is answered here: see objectsOfSelfInFetch
+            if let objects = try objectsOfSelfInFetch( fetchRequest, with: context! ) {
+                return objects
             }
+            #if !os(WASI) // the background load needs threads
             if fetchRequest is MPSBackgroundFetchRequest {
                 return try backgroundFetchObjects( fetchRequest: fetchRequest, with: context! )
             }
@@ -202,7 +204,10 @@ open class MIOPersistentStore: NSIncrementalStore
     /// Objects whose load just failed, until they are faults again. Guarded
     /// by cacheQueue.
     var unfulfilledObjectIDs = Set<NSManagedObjectID>()
+    #endif
 
+    #if !os(WASI)
+    /// The background fetches by signature. Guarded by cacheQueue.
     var backgroundFetchRecords = [String: MPSBackgroundFetchRecord]()
     #endif
 
@@ -566,6 +571,11 @@ open class MIOPersistentStore: NSIncrementalStore
     }
     
     @discardableResult func fetchObjects(identifiers:[UUID], entityName:String, context:NSManagedObjectContext) throws -> Any? {
+        return try fetchObjects(fetchRequest: fetchRequest( forIdentifiers: identifiers, entityName: entityName ), with:context)
+    }
+
+    /// The request that asks the server for those rows of the entity.
+    func fetchRequest(forIdentifiers identifiers:[UUID], entityName:String) -> NSFetchRequest<NSManagedObject> {
         let r = NSFetchRequest<NSManagedObject>(entityName: entityName)
         r.entity = persistentStoreCoordinator?.managedObjectModel.entitiesByName[entityName]
 
@@ -574,7 +584,7 @@ open class MIOPersistentStore: NSIncrementalStore
         let identifierKey = r.entity != nil ? ( delegate?.store(store: self, identifierKeyForEntity: r.entity!) ?? "identifier" ) : "identifier"
         r.predicate = MIOPredicateWithFormat(format: "%K in %@", arguments: [ identifierKey, identifiers.map { $0.uuidString } ] )
 
-        return try fetchObjects(fetchRequest:r, with:context)
+        return r
     }
     
     func storeRequest(for fetchRequest:NSFetchRequest<NSManagedObject>) throws -> MPSFetchRequest {
