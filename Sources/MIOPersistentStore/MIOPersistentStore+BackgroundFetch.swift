@@ -113,6 +113,16 @@ struct MPSBackgroundFetchRecord
     }
 }
 
+/// A weak reference to a context that can cross into a background block.
+final class MPSWeakContext: @unchecked Sendable
+{
+    weak var context: NSManagedObjectContext?
+
+    init ( _ context: NSManagedObjectContext ) {
+        self.context = context
+    }
+}
+
 struct MPSBackgroundFailedLoad
 {
     let request: MPSFetchRequest
@@ -215,7 +225,10 @@ extension MIOPersistentStore
         nonisolated(unsafe) let request = request
         nonisolated(unsafe) let entity = entity
         nonisolated(unsafe) let store = self
-        weak let weak_context = context
+        // The load must not keep the context alive. The box carries the weak
+        // reference into the background block: it is only read there, and
+        // the context is only used on its own queue.
+        let weak_context = MPSWeakContext( context )
 
         DispatchQueue.global( qos: .userInitiated ).async {
             do {
@@ -228,8 +241,8 @@ extension MIOPersistentStore
                     return known_ids
                 }
 
-                weak_context?.perform {
-                    guard let context = weak_context else { return }
+                weak_context.context?.perform {
+                    guard let context = weak_context.context else { return }
 
                     let changed = Set( store._changed_object_ids( in: object_ids ) )
                     let registered = object_ids.filter { context.registeredObject( for: $0 ) != nil }
@@ -245,7 +258,7 @@ extension MIOPersistentStore
                 Log.error( "MIOPersistentStore: background fetch of \( entity.name ?? "?" ) failed: \( error )" )
 
                 store.cacheQueue.sync {
-                    store.backgroundFetchRecords[ signature ]?.phase = .failed( error: error, load: MPSBackgroundFailedLoad( request: request, entity: entity, context: weak_context ) )
+                    store.backgroundFetchRecords[ signature ]?.phase = .failed( error: error, load: MPSBackgroundFailedLoad( request: request, entity: entity, context: weak_context.context ) )
                 }
             }
 
