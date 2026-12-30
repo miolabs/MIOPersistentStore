@@ -124,8 +124,17 @@ open class MPSCacheNode : NSObject
         return nil
     }
 
+    /// Leaves the node as one that was never loaded: no version and no
+    /// values. Keeping the values let the next row merge over them, so a
+    /// column the new row did not bring kept its old value, and a read that
+    /// could not reload the row was answered with the old ones.
     func invalidate(){
+        _lock.lock(); defer { _lock.unlock() }
         _version = 0
+        _rawValues = [:]
+        _attributeValues = nil
+        _relationshipValues = nil
+        _node = nil
     }
 
     // MARK: - Lazy conversion
