@@ -161,7 +161,7 @@ nonisolated(unsafe) fileprivate let testModel: ManagedObjectModel = {
 
 // MARK: - The "server": rows by entity name
 
-fileprivate final class TestServer
+fileprivate final class TestServer: NSObject
 {
     var itemsByEntity: [String: [[String:Any]]] = [:]
 }
@@ -211,53 +211,23 @@ fileprivate class TestSaveRequest : MPSRequest
 }
 
 
-final class CoreDataTests: XCTestCase, MIOPersistentStoreDelegate
+// The server is the store's delegate. The test case cannot be: the delegate
+// is an NSObject, and on Linux an XCTestCase is not one.
+extension TestServer: MIOPersistentStoreDelegate
 {
-    fileprivate var server: TestServer!
-    /// Kept alive for the whole test: the context does not retain its container
-    fileprivate var containers: [PersistentContainer] = []
-
-    override func setUp() {
-        super.setUp()
-        server = TestServer()
-        containers = []
-    }
-
-    /// A context on a new store, with nothing cached, talking to `server`
-    fileprivate func newManagedObjectContext() -> ManagedObjectContext {
-        PersistentStoreCoordinator.registerStoreClass(MIOPersistentStore.self, forStoreType: MIOPersistentStore.storeType)
-
-        let description = PersistentStoreDescription(url: URL(string: "dltest://\(UUID().uuidString)")!)
-        description.type = MIOPersistentStore.storeType
-
-        let container = PersistentContainer(name: "TestDB", managedObjectModel: testModel)
-        container.persistentStoreDescriptions = [description]
-
-        container.loadPersistentStores(completionHandler: { (storeDescription, error) in
-            if let error = error as NSError? {
-                fatalError("Unresolved error \(error), \(error.userInfo)")
-            }
-        })
-
-        (container.persistentStoreCoordinator.persistentStores[0] as! MIOPersistentStore).delegate = self
-        containers.append(container)
-
-        return container.viewContext
-    }
-
     //
     // MIO Persistent Store Delegate methods
     //
 
     func store(store: MIOPersistentStore, fetchRequest: FetchRequest<ManagedObject>, identifier: UUID?) -> MPSRequest? {
-        return TestFetchRequest(fetchRequest: fetchRequest, identifier: identifier, server: server)
+        return TestFetchRequest(fetchRequest: fetchRequest, identifier: identifier, server: self)
     }
 
     func store(store: MIOPersistentStore, saveRequest: SaveChangesRequest) -> MPSRequest? {
         let inserted = (saveRequest.insertedObjects ?? Set()).map {
             (entityName: $0.entity.name!, values: serializeValues(store, fromObject: $0))
         }
-        return TestSaveRequest(server: server, insertedItems: inserted)
+        return TestSaveRequest(server: self, insertedItems: inserted)
     }
 
     func store(store: MIOPersistentStore, identifierForObject object: ManagedObject) -> UUID? {
@@ -336,6 +306,42 @@ final class CoreDataTests: XCTestCase, MIOPersistentStoreDelegate
             default:
                 return value
         }
+    }
+}
+
+
+final class CoreDataTests: XCTestCase
+{
+    fileprivate var server: TestServer!
+    /// Kept alive for the whole test: the context does not retain its container
+    fileprivate var containers: [PersistentContainer] = []
+
+    override func setUp() {
+        super.setUp()
+        server = TestServer()
+        containers = []
+    }
+
+    /// A context on a new store, with nothing cached, talking to `server`
+    fileprivate func newManagedObjectContext() -> ManagedObjectContext {
+        PersistentStoreCoordinator.registerStoreClass(MIOPersistentStore.self, forStoreType: MIOPersistentStore.storeType)
+
+        let description = PersistentStoreDescription(url: URL(string: "dltest://\(UUID().uuidString)")!)
+        description.type = MIOPersistentStore.storeType
+
+        let container = PersistentContainer(name: "TestDB", managedObjectModel: testModel)
+        container.persistentStoreDescriptions = [description]
+
+        container.loadPersistentStores(completionHandler: { (storeDescription, error) in
+            if let error = error as NSError? {
+                fatalError("Unresolved error \(error), \(error.userInfo)")
+            }
+        })
+
+        (container.persistentStoreCoordinator.persistentStores[0] as! MIOPersistentStore).delegate = server
+        containers.append(container)
+
+        return container.viewContext
     }
 
     //

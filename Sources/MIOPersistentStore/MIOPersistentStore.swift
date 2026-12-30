@@ -135,6 +135,16 @@ open class MIOPersistentStore: NSIncrementalStore
         switch request {
             
         case let fetchRequest as NSFetchRequest<NSManagedObject>:
+            // A fetch by object IDs (SELF IN ...) names its rows already, so
+            // it is answered here: see objectsOfSelfInFetch
+            if let objects = try objectsOfSelfInFetch( fetchRequest, with: context! ) {
+                return objects
+            }
+            #if !os(WASI) // the background load needs threads
+            if fetchRequest is MPSBackgroundFetchRequest {
+                return try backgroundFetchObjects( fetchRequest: fetchRequest, with: context! )
+            }
+            #endif
             let obs = try fetchObjects(fetchRequest: fetchRequest, with: context!)
             return obs
             
@@ -194,6 +204,11 @@ open class MIOPersistentStore: NSIncrementalStore
     /// Objects whose load just failed, until they are faults again. Guarded
     /// by cacheQueue.
     var unfulfilledObjectIDs = Set<NSManagedObjectID>()
+    #endif
+
+    #if !os(WASI)
+    /// The background fetches by signature. Guarded by cacheQueue.
+    var backgroundFetchRecords = [String: MPSBackgroundFetchRecord]()
     #endif
 
     func loadedStoreNode(for objectID: NSManagedObjectID, with context: NSManagedObjectContext) throws -> NSIncrementalStoreNode {
@@ -556,6 +571,11 @@ open class MIOPersistentStore: NSIncrementalStore
     }
     
     @discardableResult func fetchObjects(identifiers:[UUID], entityName:String, context:NSManagedObjectContext) throws -> Any? {
+        return try fetchObjects(fetchRequest: fetchRequest( forIdentifiers: identifiers, entityName: entityName ), with:context)
+    }
+
+    /// The request that asks the server for those rows of the entity.
+    func fetchRequest(forIdentifiers identifiers:[UUID], entityName:String) -> NSFetchRequest<NSManagedObject> {
         let r = NSFetchRequest<NSManagedObject>(entityName: entityName)
         r.entity = persistentStoreCoordinator?.managedObjectModel.entitiesByName[entityName]
 
@@ -564,35 +584,48 @@ open class MIOPersistentStore: NSIncrementalStore
         let identifierKey = r.entity != nil ? ( delegate?.store(store: self, identifierKeyForEntity: r.entity!) ?? "identifier" ) : "identifier"
         r.predicate = MIOPredicateWithFormat(format: "%K in %@", arguments: [ identifierKey, identifiers.map { $0.uuidString } ] )
 
-        return try fetchObjects(fetchRequest:r, with:context)
+        return r
     }
     
-    public func fetchObjects(fetchRequest:NSFetchRequest<NSManagedObject>, with context:NSManagedObjectContext) throws -> [Any] {
-        
+    func storeRequest(for fetchRequest:NSFetchRequest<NSManagedObject>) throws -> MPSFetchRequest {
+
         if delegate == nil {
             throw MIOPersistentStoreError.delegateIsNull( storeURL!.absoluteString )
         }
-        
+
         guard let request = delegate?.store(store: self, fetchRequest: fetchRequest, identifier: nil) as? MPSFetchRequest else {
             throw MIOPersistentStoreError.invalidRequest()
         }
-        
-        try request.execute()
-        
-        Log.debug( "MIOPersistenStore:fetchObjects: \(fetchRequest.entityName!) -> \(String(describing: request.resultItems))" )
-        
-        guard let entities = request.resultItems?["entities"] as? [Any] else { throw MIOPersistentStoreError.invalidRequest("ESQUEMA AQUI")}
-        
-        guard let related_entities = request.resultItems?["relationShipEntities"] as? [Any] else { throw MIOPersistentStoreError.invalidRequest("ESQUEMA AQUI")}
-        
-        let object_ids = try updateObjects( items: entities, for: fetchRequest.entity! )
-        _ = try updateObjects( items: related_entities, for: fetchRequest.entity! )
+
+        return request
+    }
+
+    public func fetchObjects(fetchRequest:NSFetchRequest<NSManagedObject>, with context:NSManagedObjectContext) throws -> [Any] {
+
+        let request = try storeRequest( for: fetchRequest )
+        let object_ids = try loadObjectIDs( request, entity: fetchRequest.entity! )
 
         switch fetchRequest.resultType {
         case .managedObjectIDResultType: return object_ids
         case .managedObjectResultType  : return try object_ids.map { try context.existingObject(with: $0) }
         default: return []
         }
+    }
+
+    func loadObjectIDs(_ request:MPSFetchRequest, entity:NSEntityDescription) throws -> [NSManagedObjectID] {
+
+        try request.execute()
+
+        Log.debug( "MIOPersistenStore:fetchObjects: \(entity.name!) -> \(String(describing: request.resultItems))" )
+
+        guard let entities = request.resultItems?["entities"] as? [Any] else { throw MIOPersistentStoreError.invalidRequest("ESQUEMA AQUI")}
+
+        guard let related_entities = request.resultItems?["relationShipEntities"] as? [Any] else { throw MIOPersistentStoreError.invalidRequest("ESQUEMA AQUI")}
+
+        let object_ids = try updateObjects( items: entities, for: entity )
+        _ = try updateObjects( items: related_entities, for: entity )
+
+        return object_ids
     }
 
 

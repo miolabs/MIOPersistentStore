@@ -288,7 +288,10 @@ final class MPSCacheTests: XCTestCase
     // MARK: Thread safety
 
     func testConcurrentCacheAccessIsThreadSafe() throws {
-        let simple = entity("SimpleEntity")
+        // The store guards its cache itself: the test only shares the
+        // references across the threads
+        nonisolated(unsafe) let simple = entity("SimpleEntity")
+        nonisolated(unsafe) let store: MIOPersistentStore = self.store
         let ids = (0..<200).map { _ in UUID() }
 
         DispatchQueue.concurrentPerform(iterations: ids.count) { i in

@@ -29,16 +29,16 @@ public enum MPSPredicateFilters
     /// The predicate type of the Core Data in use: Foundation's `NSPredicate`
     /// with Apple's Core Data, `MIOPredicate` with MIOCoreData's own.
     public typealias Predicate = NSPredicate
-    private typealias Comparison = NSComparisonPredicate
-    private typealias Compound = NSCompoundPredicate
-    private typealias Expression = NSExpression
+    typealias Comparison = NSComparisonPredicate
+    typealias Compound = NSCompoundPredicate
+    typealias Expression = NSExpression
     #else
     /// The predicate type of the Core Data in use: Foundation's `NSPredicate`
     /// with Apple's Core Data, `MIOPredicate` with MIOCoreData's own.
     public typealias Predicate = MIOPredicate
-    private typealias Comparison = MIOComparisonPredicate
-    private typealias Compound = MIOCompoundPredicate
-    private typealias Expression = MIOExpression
+    typealias Comparison = MIOComparisonPredicate
+    typealias Compound = MIOCompoundPredicate
+    typealias Expression = MIOExpression
     #endif
 
     // MARK: - Rules
