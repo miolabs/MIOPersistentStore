@@ -35,13 +35,23 @@ private final class BackgroundFetchServer: NSObject, MIOPersistentStoreDelegate,
     private let _lock = NSLock()
     private var _rows = [[String: Any]]()
     private var _fails = false
+    private var _fails_by_identifier = false
     private var _main_thread_flags = [Bool]()
     private var _predicates = [String]()
+    /// Rows that no request by predicate brings any more
+    private var _left = Set<String>()
 
     var fails: Bool
     {
         get { _lock.withLock { _fails } }
         set { _lock.withLock { _fails = newValue } }
+    }
+
+    /// Only the requests by identifier fail
+    var failsByIdentifier: Bool
+    {
+        get { _lock.withLock { _fails_by_identifier } }
+        set { _lock.withLock { _fails_by_identifier = newValue } }
     }
 
     var requestCount: Int { _lock.withLock { _main_thread_flags.count } }
@@ -55,13 +65,41 @@ private final class BackgroundFetchServer: NSObject, MIOPersistentStoreDelegate,
         _lock.withLock { _rows.append(["classname": "BackgroundProduct", "identifier": UUID().uuidString, "name": name]) }
     }
 
+    /// The server no longer has the row.
+    func remove(_ name: String)
+    {
+        _lock.withLock { _rows.removeAll { $0["name"] as? String == name } }
+    }
+
+    /// The row changes so that it stops matching: only a request by its
+    /// identifier brings it from now on.
+    func rename(_ name: String, to new_name: String)
+    {
+        _lock.withLock {
+            guard let index = _rows.firstIndex(where: { $0["name"] as? String == name }) else { return }
+            _rows[index]["name"] = new_name
+            _rows[index]["version"] = (_rows[index]["version"] as? Int ?? 1) + 1
+            _left.insert(_rows[index]["identifier"] as! String)
+        }
+    }
+
+    func identifier(of name: String) -> UUID?
+    {
+        _lock.withLock { _rows.first { $0["name"] as? String == name }.flatMap { $0["identifier"] as? String }.flatMap { UUID(uuidString: $0) } }
+    }
+
     fileprivate func answer(predicate: String) throws -> [[String: Any]]
     {
         _lock.withLock { _main_thread_flags.append(Thread.isMainThread); _predicates.append(predicate) }
         Thread.sleep(forTimeInterval: 0.05)
 
         if fails { throw ServerDown() }
-        return _lock.withLock { _rows }
+        if failsByIdentifier && predicate.contains("identifier") { throw ServerDown() }
+        return _lock.withLock {
+            // A request by identifier brings the rows it names; any other, the rows that still match
+            if predicate.contains("identifier") { return _rows.filter { predicate.contains($0["identifier"] as! String) } }
+            return _rows.filter { _left.contains($0["identifier"] as! String) == false }
+        }
     }
 
     func store(store: MIOPersistentStore, fetchRequest: FetchRequest<ManagedObject>, identifier: UUID?) -> MPSRequest?
@@ -72,7 +110,7 @@ private final class BackgroundFetchServer: NSObject, MIOPersistentStoreDelegate,
     func store(store: MIOPersistentStore, saveRequest: SaveChangesRequest) -> MPSRequest? { nil }
     func store(store: MIOPersistentStore, identifierForObject object: ManagedObject) -> UUID? { object.value(forKey: "identifier") as? UUID }
     func store(store: MIOPersistentStore, identifierFromItem item: [String: Any], fetchEntityName: String) -> UUID? { (item["identifier"] as? String).flatMap { UUID(uuidString: $0) } }
-    func store(store: MIOPersistentStore, versionFromItem item: [String: Any], fetchEntityName: String) -> UInt64 { 1 }
+    func store(store: MIOPersistentStore, versionFromItem item: [String: Any], fetchEntityName: String) -> UInt64 { UInt64(item["version"] as? Int ?? 1) }
 }
 
 private final class BackgroundFetchServerRequest: MPSFetchRequest
@@ -219,9 +257,12 @@ private final class LiveList: @unchecked Sendable
         // By its raw name: on macOS Foundation also sees Apple's constant
         let name = Notification.Name("NSObjectsChangedInManagingContextNotification")
         _token = NotificationCenter.default.addObserver(forName: name, object: _context, queue: nil) { [weak self] note in
-            guard let self, let inserted = note.userInfo?["inserted"] as? Set<ManagedObject> else { return }
+            guard let self else { return }
+            let inserted = note.userInfo?["inserted"] as? Set<ManagedObject> ?? []
+            let deleted = note.userInfo?["deleted"] as? Set<ManagedObject> ?? []
             self._lock.withLock {
                 for object in inserted where self._objects.contains(where: { $0 === object }) == false { self._objects.append(object) }
+                self._objects.removeAll { object in deleted.contains { $0 === object } }
             }
         }
     }
@@ -409,6 +450,71 @@ final class MPSBackgroundFetchTests: XCTestCase
         XCTAssertEqual(_server.requestCount, 2)
     }
 
+    // MARK: - Rows that leave the answer
+
+    func testRowTheServerDeletedLeavesTheList() throws
+    {
+        let results = _results_controller()
+        try _wait_for_load { try results.performFetch() }
+        let deleted = try XCTUnwrap(_server.identifier(of: "Cola"))
+
+        _server.remove("Cola")
+        try _wait_for_load { _ = try _context.fetch(_background_request()) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        XCTAssertEqual(_names(of: results.objects), ["Agua"])
+        // The reload, and one request by identifier for the row that left
+        XCTAssertEqual(_server.requestCount, 3)
+        XCTAssertTrue(_server.predicates.last?.contains(deleted.uuidString) == true)
+        try _assert_not_readable(deleted)
+    }
+
+    func testRowThatStopsMatchingIsReadAgain() throws
+    {
+        var rows = [ManagedObject]()
+        try _wait_for_load { _ = try _context.fetch(_background_request()) }
+        try _wait_for_load { rows = try _context.fetch(_background_request()) }
+        XCTAssertEqual(_names(of: rows), ["Agua", "Cola"])
+        let changed = try XCTUnwrap(_server.identifier(of: "Cola"))
+        let kept = try XCTUnwrap(_server.identifier(of: "Agua"))
+
+        _server.rename("Cola", to: "none")
+        try _wait_for_load { _ = try _context.fetch(_background_request()) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        // The objects the screen holds show the row as it is now
+        XCTAssertEqual(_names(of: rows), ["Agua", "none"])
+        XCTAssertEqual(_server.requestCount, 4)
+        let asked = try XCTUnwrap(_server.predicates.last)
+        XCTAssertTrue(asked.contains(changed.uuidString))
+        XCTAssertFalse(asked.contains(kept.uuidString), "only the row that left is asked for")
+    }
+
+    func testReloadThatFailsOnTheRowsThatLeftKeepsItsError() throws
+    {
+        try _wait_for_load { _ = try _context.fetch(_background_request()) }
+
+        _server.remove("Cola")
+        _server.failsByIdentifier = true
+        var answer = [ManagedObject]()
+        try _wait_for_load { answer = try _context.fetch(_background_request()) }
+
+        XCTAssertEqual(_names(of: answer), ["Agua", "Cola"])
+        XCTAssertTrue(_store.fetchError(entityName: "BackgroundProduct") is ServerDown)
+    }
+
+    func testRefreshOfARowTheServerDeletedTakesItOutOfTheStore() throws
+    {
+        let rows = try _context.fetch(FetchRequest<ManagedObject>(entityName: "BackgroundProduct"))
+        let cola = try XCTUnwrap(rows.first { $0.value(forKey: "name") as? String == "Cola" })
+        let deleted = try XCTUnwrap(_server.identifier(of: "Cola"))
+
+        _server.remove("Cola")
+        try _store.refresh(object: cola, context: _context)
+
+        try _assert_not_readable(deleted)
+    }
+
     // MARK: - Fetches by object ID
 
     func testFetchByObjectIDsOfRowsTheStoreHasAsksNoServer() throws
@@ -487,6 +593,20 @@ final class MPSBackgroundFetchTests: XCTestCase
         let request = FetchRequest<ManagedObject>(entityName: "BackgroundProduct")
         request.predicate = predicate("SELF IN %@", object_ids)
         return request
+    }
+
+    /// The store has no values left for that row: either no node, or the
+    /// node of a row never loaded, which a context that holds the object keeps
+    private func _assert_not_readable(_ identifier: UUID, file: StaticString = #filePath, line: UInt = #line) throws
+    {
+        guard let node = try _store.cacheNode(withIdentifier: identifier, entity: _entity()) else { return }
+        XCTAssertEqual(node.version, 0, file: file, line: line)
+        XCTAssertNil(node._rawValues["name"], "a row the server no longer has must not stay readable", file: file, line: line)
+    }
+
+    private func _entity() -> EntityDescription
+    {
+        return _context.persistentStoreCoordinator!.managedObjectModel.entitiesByName["BackgroundProduct"]!
     }
 
     private func _object_id(_ identifier: UUID) -> ManagedObjectID

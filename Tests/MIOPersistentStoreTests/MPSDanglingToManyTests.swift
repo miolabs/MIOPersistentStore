@@ -177,6 +177,22 @@ final class MPSDanglingToManyTests: XCTestCase
         XCTAssertFalse( owner.hasFault(forRelationshipNamed: "members"), "the list is resolved, not a failed read" )
     }
 
+    func testDanglingMemberTheStoreHoldsAsAFaultIsLeftOutToo() throws {
+        let live = UUID(), dead = UUID()
+        let owner = try fetch("DanglingOwnerEntity", [ ownerRow(UUID(), members: [live, dead]) ])[0]
+
+        // Something read the dead row before as a fault, which leaves a node
+        // without values in the store
+        let member_entity = container.managedObjectModel.entitiesByName["DanglingMemberEntity"]!
+        let dead_node = try store.cacheNode(newNodeWithValues: [:], identifier: dead, version: 0, entity: member_entity, objectID: nil)
+        store.managedObjectContextDidRegisterObjects(with: [ dead_node.objectID ])
+
+        storeDelegate.nextRows = [ memberRow(live) ]
+        let members = owner.value(forKey: "members") as? Set<MIOCoreData.NSManagedObject> ?? []
+
+        XCTAssertEqual( members.count, 1, "the member fetch did not return the dead row: it is not part of the list" )
+    }
+
     func testEveryMemberDanglingReadsAsAnEmptyResolvedList() throws {
         let owner = try fetch("DanglingOwnerEntity", [ ownerRow(UUID(), members: [UUID(), UUID()]) ])[0]
 

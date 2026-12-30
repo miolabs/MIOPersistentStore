@@ -357,7 +357,9 @@ open class MIOPersistentStore: NSIncrementalStore
                 // hide a broken mandatory link.
                 var dangling:[UUID] = []
                 for relID in faultNodeIDs {
-                    guard let relNode = try cacheNode(withIdentifier: relID, entity: relationship.destinationEntity!) else {
+                    // No node, or one still without values after the fetch (a
+                    // context holds a fault of that row)
+                    guard let relNode = try cacheNode(withIdentifier: relID, entity: relationship.destinationEntity!), relNode.version > 0 else {
                         dangling.append( relID )
                         continue
                     }
@@ -548,6 +550,26 @@ open class MIOPersistentStore: NSIncrementalStore
         }
     }
         
+    /// The server does not have this row any more: nothing may read its
+    /// values from the store as if it were there. Returns its object ID, or
+    /// nil if the store had no node for it.
+    ///
+    /// A node no context holds leaves the store. One that a context holds
+    /// stays, as a row that was never loaded (no version, no values): a save
+    /// that touches its object, for instance to clear an inverse, still has
+    /// to find it. It leaves with the last context, as any other node.
+    @discardableResult
+    func cacheNode(rowIsGoneAtIdentifier identifier:UUID, entity:NSEntityDescription) throws -> NSManagedObjectID? {
+        guard let node = try cacheNode( withIdentifier: identifier, entity: entity ) else { return nil }
+
+        let is_registered = cacheQueue.sync { registrationCountByCacheKey[ node.cacheKey ] != nil }
+        if is_registered { node.invalidate() }
+        // From the node's own entity, so every level of its hierarchy goes
+        else { try cacheNode( deleteNodeAtIdentifier: identifier, entity: node._entity ) }
+
+        return node.objectID
+    }
+
     public func refresh(object: NSManagedObject, context: NSManagedObjectContext) throws {
                         
         let identifier = referenceObject(for: object.objectID) as! UUID
@@ -571,7 +593,9 @@ open class MIOPersistentStore: NSIncrementalStore
     }
     
     @discardableResult func fetchObjects(identifiers:[UUID], entityName:String, context:NSManagedObjectContext) throws -> Any? {
-        return try fetchObjects(fetchRequest: fetchRequest( forIdentifiers: identifiers, entityName: entityName ), with:context)
+        let fetch_request = fetchRequest( forIdentifiers: identifiers, entityName: entityName )
+        let result = try load( storeRequest( for: fetch_request ), entity: fetch_request.entity!, expecting: identifiers )
+        return try objects( result.objectIDs, of: fetch_request, in: context )
     }
 
     /// The request that asks the server for those rows of the entity.
@@ -603,8 +627,12 @@ open class MIOPersistentStore: NSIncrementalStore
     public func fetchObjects(fetchRequest:NSFetchRequest<NSManagedObject>, with context:NSManagedObjectContext) throws -> [Any] {
 
         let request = try storeRequest( for: fetchRequest )
-        let object_ids = try loadObjectIDs( request, entity: fetchRequest.entity! )
+        let result = try load( request, entity: fetchRequest.entity! )
 
+        return try objects( result.objectIDs, of: fetchRequest, in: context )
+    }
+
+    private func objects(_ object_ids:[NSManagedObjectID], of fetchRequest:NSFetchRequest<NSManagedObject>, in context:NSManagedObjectContext) throws -> [Any] {
         switch fetchRequest.resultType {
         case .managedObjectIDResultType: return object_ids
         case .managedObjectResultType  : return try object_ids.map { try context.existingObject(with: $0) }
@@ -612,20 +640,15 @@ open class MIOPersistentStore: NSIncrementalStore
         }
     }
 
-    func loadObjectIDs(_ request:MPSFetchRequest, entity:NSEntityDescription) throws -> [NSManagedObjectID] {
+    /// Runs the request and puts its answer in the store. `identifiers` are
+    /// the rows the request asked for by identifier, if it did: see ingest.
+    func load(_ request:MPSFetchRequest, entity:NSEntityDescription, expecting identifiers:[UUID]? = nil) throws -> MPSIngestResult {
 
         try request.execute()
 
         Log.debug( "MIOPersistenStore:fetchObjects: \(entity.name!) -> \(String(describing: request.resultItems))" )
 
-        guard let entities = request.resultItems?["entities"] as? [Any] else { throw MIOPersistentStoreError.invalidRequest("ESQUEMA AQUI")}
-
-        guard let related_entities = request.resultItems?["relationShipEntities"] as? [Any] else { throw MIOPersistentStoreError.invalidRequest("ESQUEMA AQUI")}
-
-        let object_ids = try updateObjects( items: entities, for: entity )
-        _ = try updateObjects( items: related_entities, for: entity )
-
-        return object_ids
+        return try ingest( request.resultItems, entity: entity, expecting: identifiers )
     }
 
 

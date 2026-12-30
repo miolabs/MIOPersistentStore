@@ -194,6 +194,103 @@ final class MPSCacheTests: XCTestCase
         XCTAssertEqual(try node.storeNode().value(for: "name") as? String, "updated")
     }
 
+    // MARK: One ingest function
+
+    private func answer(_ rows: [[String:Any]]) -> [String:Any] {
+        return [ "entities": rows, "relationShipEntities": [Any]() ]
+    }
+
+    private func objectID(_ id: UUID, _ entityName: String = "SimpleEntity") throws -> MIOCoreData.NSManagedObjectID {
+        return try XCTUnwrap( store.cacheNode(withIdentifier: id, entity: entity(entityName)) ).objectID
+    }
+
+    func testIngestReportsWhatTheAnswerChanged() throws {
+        let same = UUID(), changed = UUID(), new = UUID()
+        try fetch("SimpleEntity", rows: [ row("SimpleEntity", same, name: "same"), row("SimpleEntity", changed, name: "before") ])
+
+        let result = try store.ingest( answer([ row("SimpleEntity", same, name: "same"),
+                                                row("SimpleEntity", changed, name: "after", version: 2),
+                                                row("SimpleEntity", new, name: "new") ]), entity: entity("SimpleEntity") )
+
+        XCTAssertEqual(result.objectIDs, [ try objectID(same), try objectID(changed), try objectID(new) ], "the rows of the answer, in its order")
+        XCTAssertEqual(result.inserted, [ try objectID(new) ])
+        XCTAssertEqual(result.updated, [ try objectID(changed) ])
+        XCTAssertEqual(result.deleted, [])
+    }
+
+    func testRowAskedByIdentifierThatDoesNotComeBackLeavesTheStore() throws {
+        let alive = UUID(), gone = UUID()
+        try fetch("SimpleEntity", rows: [ row("SimpleEntity", alive, name: "alive"), row("SimpleEntity", gone, name: "gone") ])
+        let gone_object_id = try objectID(gone)
+
+        // The third identifier was never in the store: nothing to report for it
+        let result = try store.ingest( answer([ row("SimpleEntity", alive, name: "alive") ]), entity: entity("SimpleEntity"), expecting: [ alive, gone, UUID() ] )
+
+        XCTAssertEqual(result.deleted, [ gone_object_id ])
+        XCTAssertNil(try store.cacheNode(withIdentifier: gone, entity: entity("SimpleEntity")), "a row the server no longer has must not stay readable")
+        XCTAssertNotNil(try store.cacheNode(withIdentifier: alive, entity: entity("SimpleEntity")))
+    }
+
+    func testRowThatDoesNotComeBackKeepsAnEmptyNodeWhileAContextHoldsIt() throws {
+        let gone = UUID()
+        try fetch("SimpleEntity", rows: [ row("SimpleEntity", gone, name: "gone") ])
+        let gone_object_id = try objectID(gone)
+        // What a context does when it holds the object
+        store.managedObjectContextDidRegisterObjects(with: [ gone_object_id ])
+
+        let result = try store.ingest( answer([]), entity: entity("SimpleEntity"), expecting: [ gone ] )
+
+        // A save that touches the object still has to find its node
+        XCTAssertEqual(result.deleted, [ gone_object_id ])
+        let node = try XCTUnwrap( store.cacheNode(withIdentifier: gone, entity: entity("SimpleEntity")) )
+        XCTAssertEqual(node.version, 0)
+        XCTAssertNil(try node.storeNode().value(for: "name"), "a row the server no longer has must not stay readable")
+        XCTAssertNoThrow(try store.cacheNode(updateNodeWithValues: [ "name": "x" ], identifier: gone, entity: entity("SimpleEntity")))
+    }
+
+    func testRowThatDoesNotComeBackStaysWhenItWasNotAskedByIdentifier() throws {
+        let other = UUID()
+        try fetch("SimpleEntity", rows: [ row("SimpleEntity", other, name: "other") ])
+
+        // An answer to a predicate says nothing about the rows it leaves out
+        let result = try store.ingest( answer([]), entity: entity("SimpleEntity") )
+
+        XCTAssertEqual(result.deleted, [])
+        XCTAssertNotNil(try store.cacheNode(withIdentifier: other, entity: entity("SimpleEntity")))
+    }
+
+    func testSubentityRowThatDoesNotComeBackLeavesEveryHierarchyLevel() throws {
+        let id = UUID()
+        try fetch("BaseEntity", rows: [ row("DerivedEntity", id, name: "derived") ])
+
+        // Asked through the parent entity, as a to-one to the parent does
+        let result = try store.ingest( answer([]), entity: entity("BaseEntity"), expecting: [ id ] )
+
+        XCTAssertEqual(result.deleted.count, 1)
+        XCTAssertNil(try store.cacheNode(withIdentifier: id, entity: entity("DerivedEntity")))
+        XCTAssertNil(try store.cacheNode(withIdentifier: id, entity: entity("BaseEntity")))
+    }
+
+    func testInvalidatedNodeKeepsNoValues() throws {
+        let id = UUID()
+        var first = row("SimpleEntity", id, name: "before")
+        first["type"] = 3
+        try fetch("SimpleEntity", rows: [ first ])
+        let node = try XCTUnwrap( store.cacheNode(withIdentifier: id, entity: entity("SimpleEntity")) )
+        XCTAssertEqual(try node.storeNode().value(for: "type") as? Int16, 3)
+
+        node.invalidate()
+        XCTAssertEqual(node.version, 0)
+        XCTAssertNil(try node.storeNode().value(for: "name"), "an invalidated node must not answer with the values it had")
+
+        // The row as it is now, without the column: the old value must not survive
+        try fetch("SimpleEntity", rows: [ row("SimpleEntity", id, name: "after") ])
+
+        XCTAssertEqual(node.version, 1)
+        XCTAssertEqual(try node.storeNode().value(for: "name") as? String, "after")
+        XCTAssertNil(try node.storeNode().value(for: "type"))
+    }
+
     // MARK: Entity hierarchy
 
     func testSubentityRowRegistersUnderEveryHierarchyLevel() throws {

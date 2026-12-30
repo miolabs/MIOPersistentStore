@@ -35,7 +35,7 @@ extension MIOPersistentStore
         if missing.isEmpty == false {
             let entity = fetchRequest.entity!
             let request = try storeRequest( for: self.fetchRequest( forIdentifiers: missing, entityName: entity.name! ) )
-            _ = try loadObjectIDs( request, entity: entity )
+            _ = try load( request, entity: entity, expecting: missing )
         }
 
         let still_missing = missing.isEmpty ? Set<UUID>() : Set( _not_cached( object_ids ) )
@@ -221,26 +221,36 @@ extension MIOPersistentStore
 
         DispatchQueue.global( qos: .userInitiated ).async {
             do {
-                let object_ids = try store.loadObjectIDs( request, entity: entity )
+                let object_ids = try store.load( request, entity: entity ).objectIDs
 
-                let known_ids = store.cacheQueue.sync {
-                    let known_ids = Set( store.backgroundFetchRecords[ signature ]?.resultIDs ?? [] )
+                let last_ids = store.cacheQueue.sync { store.backgroundFetchRecords[ signature ]?.resultIDs ?? [] }
+                let left = try store._rows_that_left( last_ids, answer: object_ids, entity: entity )
+                let known_ids = Set( last_ids )
+
+                store.cacheQueue.sync {
                     store.backgroundFetchRecords[ signature ]?.resultIDs = object_ids
                     store.backgroundFetchRecords[ signature ]?.phase = .idle
-                    return known_ids
                 }
 
+                // After the merge: a context that takes a delete reads the row
+                // one last time, and must find it in the store, not ask for it
+                if weak_context == nil { store._rows_are_gone( left.deleted ) }
+
                 weak_context?.perform {
-                    guard let context = weak_context else { return }
+                    guard let context = weak_context else { return store._rows_are_gone( left.deleted ) }
+                    defer { store._rows_are_gone( left.deleted ) }
 
                     let changed = Set( store._changed_object_ids( in: object_ids ) )
                     let registered = object_ids.filter { context.registeredObject( for: $0 ) != nil }
+                    // A row that left the answer and still exists is reported as
+                    // updated, so a live list checks it again against its predicate
                     let updated = registered.filter { changed.contains( $0 ) || known_ids.contains( $0 ) == false }
+                                + left.existing.filter { context.registeredObject( for: $0 ) != nil }
                     let inserted = object_ids.filter { context.registeredObject( for: $0 ) == nil }
 
-                    if inserted.isEmpty && updated.isEmpty { return }
+                    if inserted.isEmpty && updated.isEmpty && left.deleted.isEmpty { return }
 
-                    NSManagedObjectContext.mergeChanges( fromRemoteContextSave: [ NSInsertedObjectsKey: inserted, NSUpdatedObjectsKey: updated ], into: [ context ] )
+                    NSManagedObjectContext.mergeChanges( fromRemoteContextSave: [ NSInsertedObjectsKey: inserted, NSUpdatedObjectsKey: updated, NSDeletedObjectsKey: left.deleted ], into: [ context ] )
                 }
             }
             catch {
@@ -252,6 +262,29 @@ extension MIOPersistentStore
             }
 
             store._post_fetch_activity()
+        }
+    }
+
+    /// The rows of the last answer that this one does not bring are asked by
+    /// identifier, in one request: the ones the server does not have were
+    /// deleted, the others changed and no longer match the request.
+    private func _rows_that_left ( _ last_ids: [NSManagedObjectID], answer object_ids: [NSManagedObjectID], entity: NSEntityDescription ) throws -> ( existing: [NSManagedObjectID], deleted: [NSManagedObjectID] ) {
+        let answered = Set( object_ids )
+        let identifiers = last_ids.filter { answered.contains( $0 ) == false }.compactMap { referenceObject( for: $0 ) as? UUID }
+        if identifiers.isEmpty { return ( [], [] ) }
+
+        // Not marked as asked by identifier: the nodes of the deleted rows
+        // stay until the context has merged the delete (_rows_are_gone)
+        let request = try storeRequest( for: fetchRequest( forIdentifiers: identifiers, entityName: entity.name! ) )
+        let existing = Set( try load( request, entity: entity ).objectIDs )
+
+        return ( Array( existing ), last_ids.filter { answered.contains( $0 ) == false && existing.contains( $0 ) == false } )
+    }
+
+    private func _rows_are_gone ( _ object_ids: [NSManagedObjectID] ) {
+        for object_id in object_ids {
+            guard let identifier = referenceObject( for: object_id ) as? UUID else { continue }
+            _ = try? cacheNode( rowIsGoneAtIdentifier: identifier, entity: object_id.entity )
         }
     }
 
